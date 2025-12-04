@@ -49,21 +49,57 @@ SOFT_SKILLS = {
 }
 
 
-def parse_pg_skill_list(text):
-    if not text or not isinstance(text, str):
-        return []
-    if not (text.startswith("{") and text.endswith("}")):
+def parse_pg_skill_list(value):
+    """
+    Універсальний парсер:
+    - {a,b,c}
+    - ["a", "b", "c"]
+    - "a, b, c"
+    - "a"
+    - або вже list
+    """
+    if value is None:
         return []
 
-    text = text[1:-1]  # remove { }
-    skills = [s.strip() for s in text.split(",") if s.strip()]
-    return skills
+    # Випадок, коли в DataFrame вже list
+    if isinstance(value, list):
+        return [str(x).strip() for x in value if str(x).strip()]
+
+    # Строковий формат
+    if isinstance(value, str):
+        text = value.strip()
+        if not text:
+            return []
+
+        # 1) Postgres-формат: {a,b,c}
+        if text.startswith("{") and text.endswith("}"):
+            inner = text[1:-1]
+            return [s.strip() for s in inner.split(",") if s.strip()]
+
+        # 2) Python-список у строковому вигляді: ["a", "b"]
+        if text.startswith("[") and text.endswith("]"):
+            try:
+                parsed = ast.literal_eval(text)
+                if isinstance(parsed, list):
+                    return [str(x).strip() for x in parsed if str(x).strip()]
+            except Exception:
+                pass
+
+        # 3) Проста строка з комами: "a, b, c"
+        if "," in text:
+            return [s.strip() for s in text.split(",") if s.strip()]
+
+        # 4) Просто один скіл: "Python"
+        return [text]
+
+    # Якщо щось інше (int/float і т.д.)
+    return [str(value).strip()]
 
 
 def clean_skills(skills):
     cleaned = []
     for s in skills:
-        s_lower = s.lower().strip()
+        s_lower = str(s).lower().strip()
 
         # remove soft skills
         if s_lower in SOFT_SKILLS:
@@ -84,9 +120,6 @@ def process_skills_column(df):
     return df
 
 
-# ============================================================
-# 3. BUILD TOP-N SKILLS VOCABULARY
-# ============================================================
 def build_top_skills(df, top_n=200):
     all_skills = []
     for skills in df["skills_list"]:
@@ -120,7 +153,7 @@ def build_text_features(df):
     )
 
     vectorizer = TfidfVectorizer(
-        max_features=5000,
+        max_features=3000,
         ngram_range=(1, 2),
         min_df=3
     )
@@ -132,19 +165,22 @@ def build_text_features(df):
 # ============================================================
 # 6. ENCODE CATEGORY & LOCATION
 # ============================================================
-def encode_category_location(train_df, pred_df):
+def encode_category_location(train_df, pred_df, full_df):
     cat_encoder = LabelEncoder()
     loc_encoder = LabelEncoder()
 
-    train_df["category_enc"] = cat_encoder.fit_transform(train_df["category"].astype(str))
-    train_df["location_enc"] = loc_encoder.fit_transform(train_df["location"].astype(str))
+    # fit on full dataset, not only train
+    cat_encoder.fit(full_df["category"].astype(str))
+    loc_encoder.fit(full_df["location"].astype(str))
 
-    pred_df["category_enc"] = cat_encoder.transform(pred_df["category"].astype(str))
-    pred_df["location_enc"] = loc_encoder.transform(pred_df["location"].astype(str))
+    train_df.loc[:, "category_enc"] = cat_encoder.transform(train_df["category"].astype(str))
+    train_df.loc[:, "location_enc"] = loc_encoder.transform(train_df["location"].astype(str))
 
-    # convert to sparse matrices for hstack
+    pred_df.loc[:, "category_enc"] = cat_encoder.transform(pred_df["category"].astype(str))
+    pred_df.loc[:, "location_enc"] = loc_encoder.transform(pred_df["location"].astype(str))
+
     X_train_catloc = csr_matrix(train_df[["category_enc", "location_enc"]].values)
-    X_pred_catloc = csr_matrix(pred_df[["category_enc", "location_enc"]].values)
+    X_pred_catloc  = csr_matrix(pred_df[["category_enc", "location_enc"]].values)
 
     return X_train_catloc, X_pred_catloc
 
@@ -183,7 +219,7 @@ def update_database(pred_df):
     for _, row in pred_df.iterrows():
         cur.execute("""
             UPDATE jobs
-            SET salary_average = %s
+            SET predicted_salary = %s
             WHERE job_id = %s
         """, (float(row["predicted_salary"]), row["job_id"]))
 
@@ -207,6 +243,7 @@ def main():
 
     print("📊 Building top skills...")
     top_skills = build_top_skills(train_df, top_n=200)
+    print(f"   Top skills: {len(top_skills)}")
 
     print("📦 Encoding skills...")
     X_train_sk = one_hot_encode_skills(train_df, top_skills)
@@ -221,7 +258,7 @@ def main():
     )
 
     print("🌍 Encoding category/location...")
-    X_train_catloc, X_pred_catloc = encode_category_location(train_df, pred_df)
+    X_train_catloc, X_pred_catloc = encode_category_location(train_df, pred_df, df)
 
     print("🔗 Combining matrices...")
     X_train = hstack([X_text_train, csr_matrix(X_train_sk), X_train_catloc])
@@ -236,8 +273,8 @@ def main():
     pred_df["predicted_salary"] = model.predict(X_pred)
     print(pred_df)
 
-    # print("💾 Updating database...")
-    # update_database(pred_df)
+    print("💾 Updating database...")
+    update_database(pred_df)
 
     print("✅ DONE — Salary prediction pipeline completed!")
 

@@ -1,20 +1,45 @@
 import os
-import psycopg2
-import pandas as pd
-import numpy as np
+import ast
 from collections import Counter
-from dotenv import load_dotenv
 
+import joblib
+import numpy as np
+import pandas as pd
+import psycopg2
+from dotenv import load_dotenv
+from scipy.sparse import hstack, csr_matrix
 from sklearn.feature_extraction.text import TfidfVectorizer
 from sklearn.preprocessing import LabelEncoder
-from scipy.sparse import hstack, csr_matrix
-
 from xgboost import XGBRegressor
-import joblib
+
+# щоб XGBoost не зʼїв всю памʼять
+MAX_TRAIN_ROWS = 50000
+
+SOFT_SKILLS = {
+    "комунікабельність",
+    "стресостійкість",
+    "відповідальність",
+    "активність",
+    "пунктуальність",
+    "дисциплінованість",
+    "стабільність",
+    "організованість",
+    "уважність",
+    "бажання розвиватися",
+    "креативність",
+    "уміння працювати в команді",
+    "робота в команді",
+    "лідерські якості",
+    "мотивація",
+    "ініціативність",
+    "самоорганізація",
+    "наполегливість",
+    "швидке навчання",
+}
 
 
 # ============================================================
-# 1. LOAD DATA FROM DATABASE
+# 1. LOAD DATA (тільки з відомою зарплатою)
 # ============================================================
 
 def load_data():
@@ -25,29 +50,27 @@ def load_data():
         database=os.getenv("DB_NAME"),
         user=os.getenv("DB_USER"),
         password=os.getenv("DB_PASSWORD"),
-        port=os.getenv("DB_PORT")
+        port=os.getenv("DB_PORT"),
     )
 
-    df = pd.read_sql("""
-        SELECT job_id, title, description, skills, salary_average, category, location
+    df = pd.read_sql(
+        """
+        SELECT job_id, title, description, skills,
+               salary_average, category, location
         FROM jobs
-    """, conn)
+        WHERE salary_average IS NOT NULL
+          AND salary_average > 0
+        """,
+        conn,
+    )
 
     conn.close()
     return df
 
 
 # ============================================================
-# 2. SKILLS PARSING + SOFT SKILL CLEANING
+# 2. SKILLS PARSING + CLEANING
 # ============================================================
-SOFT_SKILLS = {
-    "комунікабельність", "стресостійкість", "відповідальність", "активність",
-    "пунктуальність", "дисциплінованість", "стабільність", "організованість",
-    "уважність", "бажання розвиватися", "креативність", "уміння працювати в команді",
-    "робота в команді", "лідерські якості", "мотивація", "ініціативність",
-    "самоорганізація", "наполегливість", "швидке навчання"
-}
-
 
 def parse_pg_skill_list(value):
     """
@@ -61,11 +84,9 @@ def parse_pg_skill_list(value):
     if value is None:
         return []
 
-    # Випадок, коли в DataFrame вже list
     if isinstance(value, list):
         return [str(x).strip() for x in value if str(x).strip()]
 
-    # Строковий формат
     if isinstance(value, str):
         text = value.strip()
         if not text:
@@ -85,14 +106,13 @@ def parse_pg_skill_list(value):
             except Exception:
                 pass
 
-        # 3) Проста строка з комами: "a, b, c"
+        # 3) Комами розділений текст: "a, b, c"
         if "," in text:
             return [s.strip() for s in text.split(",") if s.strip()]
 
-        # 4) Просто один скіл: "Python"
+        # 4) Один скіл
         return [text]
 
-    # Якщо щось інше (int/float і т.д.)
     return [str(value).strip()]
 
 
@@ -101,26 +121,27 @@ def clean_skills(skills):
     for s in skills:
         s_lower = str(s).lower().strip()
 
-        # remove soft skills
         if s_lower in SOFT_SKILLS:
             continue
 
-        # remove garbage
         if len(s_lower) < 2:
             continue
 
         cleaned.append(s_lower)
-
     return cleaned
 
 
-def process_skills_column(df):
+def process_skills_column(df: pd.DataFrame) -> pd.DataFrame:
     df["skills_list"] = df["skills"].apply(parse_pg_skill_list)
     df["skills_list"] = df["skills_list"].apply(clean_skills)
     return df
 
 
-def build_top_skills(df, top_n=200):
+# ============================================================
+# 3. TOP SKILLS
+# ============================================================
+
+def build_top_skills(df: pd.DataFrame, top_n: int = 200):
     all_skills = []
     for skills in df["skills_list"]:
         all_skills.extend(skills)
@@ -130,32 +151,28 @@ def build_top_skills(df, top_n=200):
     return top
 
 
-# ============================================================
-# 4. ONE-HOT ENCODE TOP SKILLS
-# ============================================================
 def one_hot_encode_skills(df: pd.DataFrame, top_skills):
     rows = []
     for skills in df["skills_list"]:
         sset = set(skills)
-        row = [1 if skill in sset else 0 for skill in top_skills]
-        rows.append(row)
+        rows.append([1 if skill in sset else 0 for skill in top_skills])
     return np.array(rows, dtype=np.float32)
 
 
 # ============================================================
-# 5. TF-IDF TEXT FEATURES (ЗМЕНШЕНИЙ РОЗМІР)
+# 4. TF-IDF TEXT FEATURES (title + description)
 # ============================================================
+
 def build_text_features(df: pd.DataFrame):
     df["text"] = (
         df["title"].fillna("") + " " +
-        df["description"].fillna("") + " " +
-        df["skills_list"].apply(lambda x: " ".join(x))
+        df["description"].fillna("")
     )
 
     vectorizer = TfidfVectorizer(
-        max_features=3000,      # було 5000 — тепер легше
-        ngram_range=(1, 2),
-        min_df=5               # було 3 — менше рідкісних слів
+        max_features=2000,      # лайт-версія
+        ngram_range=(1, 1),
+        min_df=10,
     )
 
     X_text = vectorizer.fit_transform(df["text"])
@@ -163,146 +180,102 @@ def build_text_features(df: pd.DataFrame):
 
 
 # ============================================================
-# 6. ENCODE CATEGORY & LOCATION
+# 5. CATEGORY & LOCATION ENCODING
 # ============================================================
-def encode_category_location(train_df: pd.DataFrame,
-                             pred_df: pd.DataFrame,
-                             full_df: pd.DataFrame):
+
+def encode_category_location_train(df: pd.DataFrame):
+    """
+    Повертає:
+    - матрицю (category_enc, location_enc)
+    - енкодер категорій
+    - енкодер локацій
+    """
     cat_encoder = LabelEncoder()
     loc_encoder = LabelEncoder()
 
-    # fit on full dataset, not only train
-    cat_encoder.fit(full_df["category"].astype(str))
-    loc_encoder.fit(full_df["location"].astype(str))
+    df["category"] = df["category"].astype(str).fillna("")
+    df["location"] = df["location"].astype(str).fillna("")
 
-    train_df.loc[:, "category_enc"] = cat_encoder.transform(train_df["category"].astype(str))
-    train_df.loc[:, "location_enc"] = loc_encoder.transform(train_df["location"].astype(str))
+    df["category_enc"] = cat_encoder.fit_transform(df["category"])
+    df["location_enc"] = loc_encoder.fit_transform(df["location"])
 
-    pred_df.loc[:, "category_enc"] = cat_encoder.transform(pred_df["category"].astype(str))
-    pred_df.loc[:, "location_enc"] = loc_encoder.transform(pred_df["location"].astype(str))
+    X_catloc = csr_matrix(
+        df[["category_enc", "location_enc"]].values.astype(np.float32)
+    )
 
-    X_train_catloc = csr_matrix(train_df[["category_enc", "location_enc"]].values.astype(np.float32))
-    X_pred_catloc = csr_matrix(pred_df[["category_enc", "location_enc"]].values.astype(np.float32))
-
-    return X_train_catloc, X_pred_catloc
+    return X_catloc, cat_encoder, loc_encoder
 
 
 # ============================================================
-# 7. TRAIN MODEL (ТРОХИ ЛЕГШИЙ)
+# 6. TRAIN MODEL
 # ============================================================
+
 def train_xgb(X, y):
     model = XGBRegressor(
-        n_estimators=300,          # було 400
-        max_depth=7,               # було 8
+        n_estimators=200,
+        max_depth=7,
         learning_rate=0.05,
         subsample=0.8,
         colsample_bytree=0.8,
         tree_method="hist",
         objective="reg:squarederror",
-        n_jobs=4
+        n_jobs=4,
     )
     model.fit(X, y)
     return model
 
 
 # ============================================================
-# 8. SAVE PREDICTIONS BACK TO DB (якщо треба)
+# 7. MAIN TRAINING PIPELINE
 # ============================================================
-def update_database(pred_df: pd.DataFrame):
-    load_dotenv()
 
-    conn = psycopg2.connect(
-        host=os.getenv("DB_HOST"),
-        database=os.getenv("DB_NAME"),
-        user=os.getenv("DB_USER"),
-        password=os.getenv("DB_PASSWORD"),
-        port=os.getenv("DB_PORT")
-    )
-    cur = conn.cursor()
-
-    for _, row in pred_df.iterrows():
-        cur.execute("""
-            UPDATE jobs
-            SET salary_average = %s
-            WHERE job_id = %s
-        """, (float(row["predicted_salary"]), row["job_id"]))
-
-    conn.commit()
-    conn.close()
-
-
-# ============================================================
-# 9. MAIN PIPELINE
-# ============================================================
 def main():
     print("📥 Loading data...")
     df = load_data()
+    print(f"   Loaded rows: {len(df)}")
+
+    if df.empty:
+        print("❌ No data to train on.")
+        return
 
     print("🧹 Processing skills...")
     df = process_skills_column(df)
 
-    # Split train/predict sets
-    train_df = df[df["salary_average"].notna()].copy()
-    pred_df = df[df["salary_average"].isna()].copy()
-
-    if train_df.empty:
-        print("❌ No rows with salary_average — nothing to train on.")
-        return
-
-    print(f"   Train rows: {len(train_df)}, to predict: {len(pred_df)}")
+    # семплінг для економії памʼяті
+    if len(df) > MAX_TRAIN_ROWS:
+        df = df.sample(MAX_TRAIN_ROWS, random_state=42).copy()
+        print(f"   After sampling: {len(df)} rows")
 
     print("📊 Building top skills...")
-    top_skills = build_top_skills(train_df, top_n=200)
+    top_skills = build_top_skills(df, top_n=200)
     print(f"   Top skills: {len(top_skills)}")
 
     print("📦 Encoding skills...")
-    X_train_sk = one_hot_encode_skills(train_df, top_skills)
-    X_pred_sk = one_hot_encode_skills(pred_df, top_skills) if len(pred_df) > 0 else np.empty((0, len(top_skills)), dtype=np.float32)
+    X_sk = one_hot_encode_skills(df, top_skills)
 
     print("✍️ Building TF-IDF features...")
-    X_text_train, tfidf = build_text_features(train_df)
-    if len(pred_df) > 0:
-        X_text_pred = tfidf.transform(
-            pred_df["title"].fillna("") + " " +
-            pred_df["description"].fillna("") + " " +
-            pred_df["skills_list"].apply(lambda x: " ".join(x))
-        )
-    else:
-        X_text_pred = csr_matrix((0, X_text_train.shape[1]), dtype=np.float32)
+    X_text, vectorizer = build_text_features(df)
 
     print("🌍 Encoding category/location...")
-    X_train_catloc, X_pred_catloc = encode_category_location(train_df, pred_df, df)
+    X_catloc, cat_encoder, loc_encoder = encode_category_location_train(df)
 
     print("🔗 Combining matrices...")
-    X_train = hstack([X_text_train, csr_matrix(X_train_sk), X_train_catloc])
-    X_pred = hstack([X_text_pred, csr_matrix(X_pred_sk), X_pred_catloc])
-
-    # 🔽 Приводимо до float32, щоб зменшити навантаження на памʼять
-    X_train = X_train.astype(np.float32)
-    X_pred = X_pred.astype(np.float32)
-    y_train = train_df["salary_average"].astype(np.float32)
+    X = hstack([X_text, csr_matrix(X_sk), X_catloc], format="csr").astype(np.float32)
+    y = df["salary_average"].astype(np.float32).values
 
     print("🚀 Training model...")
-    model = train_xgb(X_train, y_train)
+    model = train_xgb(X, y)
 
     print("💾 Saving model & artifacts to models/ ...")
     os.makedirs("models", exist_ok=True)
+
     joblib.dump(model, "models/salary_model_xgb.pkl")
-    joblib.dump(tfidf, "models/job_text_vectorizer.pkl")
+    joblib.dump(vectorizer, "models/job_text_vectorizer.pkl")
     joblib.dump(top_skills, "models/job_top_skills.pkl")
+    joblib.dump(cat_encoder, "models/job_category_encoder.pkl")
+    joblib.dump(loc_encoder, "models/job_location_encoder.pkl")
 
-    if len(pred_df) > 0:
-        print("🤖 Predicting for rows without salary...")
-        pred_df["predicted_salary"] = model.predict(X_pred)
-        print(pred_df[["job_id", "predicted_salary"]].head())
-
-        # Якщо захочеш оновлювати БД — розкоментуй:
-        # print("💾 Updating database...")
-        # update_database(pred_df)
-    else:
-        print("ℹ No rows with missing salary_average — nothing to predict.")
-
-    print("✅ DONE — Salary prediction pipeline completed!")
+    print("✅ DONE — Salary model trained & artifacts saved.")
 
 
 if __name__ == "__main__":
